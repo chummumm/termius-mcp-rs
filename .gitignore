@@ -9,6 +9,7 @@ __pycache__/
 /.termius*/
 /state
 /state.lock
+/sync.lock
 /master.key
 /review-work/
 *.pem

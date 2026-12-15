@@ -385,6 +385,16 @@ async fn authenticate(
         .username
         .as_deref()
         .context("Host has no SSH username")?;
+    // A server may accept this user without credentials even when the vault
+    // has a password. Ask before loading keys or sending any secret.
+    if handle
+        .authenticate_none(username)
+        .await
+        .map_err(|_| anyhow!("SSH authentication negotiation failed"))?
+        .success()
+    {
+        return Ok(());
+    }
     if let Some(encoded) = endpoint.private_key.as_deref().filter(|s| !s.is_empty()) {
         let key = keys::decode_secret_key(
             encoded,
@@ -1317,6 +1327,7 @@ pub async fn run_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::server;
 
     fn verification_spec(target: bool, jumps: &[bool]) -> ConnectionSpec {
         let endpoint = |strict_host_key_check| Endpoint {
@@ -1337,6 +1348,83 @@ mod tests {
             target: endpoint(target),
             jumps: jumps.iter().copied().map(endpoint).collect(),
         }
+    }
+
+    struct AuthServer {
+        allow_none: bool,
+        attempts: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    }
+
+    impl server::Handler for AuthServer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, user: &str) -> Result<server::Auth, Self::Error> {
+            self.attempts.send("none").unwrap();
+            Ok(if self.allow_none && user == "fixture" {
+                server::Auth::Accept
+            } else {
+                server::Auth::reject()
+            })
+        }
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> Result<server::Auth, Self::Error> {
+            self.attempts.send("password").unwrap();
+            Ok(if user == "fixture" && password == "fixture-password" {
+                server::Auth::Accept
+            } else {
+                server::Auth::reject()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn server_can_accept_none_even_with_a_saved_password() -> Result<()> {
+        let key = keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]);
+        let server_config = Arc::new(server::Config {
+            keys: vec![key.into()],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        for (allow_none, password, success) in [
+            (true, None, true),
+            (true, Some(""), true),
+            (true, Some("old-password"), true),
+            (false, Some("fixture-password"), true),
+            (false, Some("wrong-password"), false),
+        ] {
+            let mut endpoint = verification_spec(false, &[]).target;
+            endpoint.password = password.map(str::to_owned);
+            let (client_io, server_io) = tokio::io::duplex(65536);
+            let (attempts, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let handler = AuthServer {
+                allow_none,
+                attempts,
+            };
+            let cfg = server_config.clone();
+            let peer =
+                tokio::spawn(
+                    async move { server::run_stream(cfg, server_io, handler).await?.await },
+                );
+            let verifier = HostVerifier::new(&endpoint).await?;
+            let mut handle = client::connect_stream(config(&endpoint), client_io, verifier).await?;
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                authenticate(&mut handle, &endpoint, false),
+            )
+            .await?;
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(observed.try_recv()?, "none");
+            if !allow_none {
+                assert_eq!(observed.try_recv()?, "password");
+            }
+            assert!(observed.try_recv().is_err());
+            peer.abort();
+        }
+        Ok(())
     }
 
     #[test]

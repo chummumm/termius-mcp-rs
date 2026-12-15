@@ -210,6 +210,9 @@ client. Use the output controls above to reduce either representation.
   true. Raw cloud setting values follow Python's truthiness conversion (including
   nonempty strings), not a yes/no string parser. This metadata/reference-command
   compatibility does not enable forwarding in native MCP connections.
+- SSH and SFTP first send an SSH `none` request with the username at each hop.
+  If the server accepts it, the client sends no saved credentials. If declined,
+  the client proceeds with the configured authentication methods.
 - Local SSH agent and automatic local-key lookup are used only for direct
   connections without explicit vault credentials. Password, encrypted private
   key and key passphrase authentication are implemented.
@@ -256,8 +259,13 @@ On Unix, the directory must be owned by the current user with mode `0700` and
 state files with mode `0600`. Symlinks and hard-linked state files are rejected.
 Windows relies on filesystem ACLs and the OS credential store for access
 control. Files are saved atomically with locking and stale-writer detection.
-The CLI and a running MCP process reload each other's state; retry a reported
-concurrent-update conflict.
+
+Multiple terminals and MCP processes can share one login and run SSH and SFTP
+operations concurrently. Processes using the same data directory briefly wait
+for writes at startup and reuse fresh inventory from other processes during
+automatic sync. Signing out affects all terminals sharing that directory.
+Use a separate `TERMIUS_DATA_DIR` per account for independent logins. If the
+login changes while waiting for a refresh, check the active account before retrying.
 
 The input or output transport closing ends the MCP session and cancels active
 operations; a broken output pipe does not leave the server waiting for more input.

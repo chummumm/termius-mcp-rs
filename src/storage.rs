@@ -10,6 +10,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -136,15 +137,47 @@ fn ensure_directory(directory: &Path) -> Result<PathBuf> {
         .context("Cannot resolve local state directory")
 }
 
-fn lock(directory: &Path) -> Result<File> {
-    let path = directory.join("state.lock");
-    let file = match sensitive_open(&path, true, true) {
-        Ok(file) => file,
-        Err(_) => sensitive_open(&path, true, false)?,
+fn lock_file(directory: &Path, name: &str) -> Result<File> {
+    let path = directory.join(name);
+    sensitive_open(&path, true, true).or_else(|_| sensitive_open(&path, true, false))
+}
+
+#[derive(Clone, Copy)]
+enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+fn try_lock(file: &File, mode: LockMode) -> Result<bool> {
+    let result = match mode {
+        LockMode::Shared => FileExt::try_lock_shared(file),
+        LockMode::Exclusive => FileExt::try_lock_exclusive(file),
     };
-    // Avoid an unbounded startup/status wait if another process is stuck.
-    file.try_lock_exclusive()
-        .map_err(|_| anyhow!("Another Termius process is updating local state; retry shortly"))?;
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(false),
+        Err(e) => Err(e).context("Cannot lock local state"),
+    }
+}
+
+fn state_lock(directory: &Path, mode: LockMode) -> Result<File> {
+    let file = lock_file(directory, "state.lock")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !try_lock(&file, mode)? {
+        if Instant::now() >= deadline {
+            bail!("Another Termius process is updating local state; retry shortly");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(file)
+}
+
+/// Coordinate cloud pulls without holding the state lock over network I/O.
+pub(crate) async fn sync_lock(directory: &Path) -> Result<File> {
+    let file = lock_file(directory, "sync.lock")?;
+    while !try_lock(&file, LockMode::Exclusive)? {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     Ok(file)
 }
 
@@ -378,8 +411,13 @@ impl Store {
         keyring_override: Option<&str>,
     ) -> Result<Self> {
         let directory = ensure_directory(&directory)?;
-        let _lock = lock(&directory)?;
+        let guard = state_lock(&directory, LockMode::Exclusive)?;
         let envelope = existing_envelope(&directory)?;
+        // Only the creator needs exclusivity during key derivation. An existing
+        // envelope is a complete snapshot and saves still check its revision.
+        if envelope.is_some() {
+            drop(guard);
+        }
         let (backend, secret) = select_secret(
             &directory,
             envelope.as_ref().map(|v| v.backend.as_str()),
@@ -420,7 +458,7 @@ impl Store {
 
     /// Refreshes other-process changes without repeating the expensive key derivation.
     pub fn reload(&mut self) -> Result<()> {
-        let _lock = lock(&self.directory)?;
+        let _lock = state_lock(&self.directory, LockMode::Shared)?;
         let envelope = existing_envelope(&self.directory)?;
         match envelope {
             Some(envelope) => {
@@ -442,7 +480,7 @@ impl Store {
     }
 
     pub fn save(&self) -> Result<()> {
-        let _lock = lock(&self.directory)?;
+        let _lock = state_lock(&self.directory, LockMode::Exclusive)?;
         self.save_locked()
     }
 

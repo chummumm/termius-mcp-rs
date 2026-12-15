@@ -9,10 +9,11 @@ use std::{
     time::Duration,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_SYNC_TTL: u64 = 60;
+const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub fn catalog() -> &'static Value {
     static CATALOG: OnceLock<Value> = OnceLock::new();
@@ -142,7 +143,7 @@ impl Runtime {
                 let state = self.snapshot().await?;
                 let session = state.session.as_ref().unwrap_or(&Value::Null);
                 let mut out = inventory::counts(&state.inventory);
-                out["logged_in"] = json!(signed_in(&state));
+                out["logged_in"] = json!(login_identity(&state).is_some());
                 out["username"] = session.get("username").cloned().unwrap_or(json!(""));
                 out["encryption_schema"] = session
                     .get("encryption_schema")
@@ -227,13 +228,14 @@ impl Runtime {
             "sync" => {
                 let _guard = self.mutation.lock().await;
                 let previous = self.snapshot().await?;
-                require_signed_in(&previous)?;
+                let deadline = Instant::now() + SYNC_TIMEOUT;
+                let (_sync, previous) = self.begin_sync(previous, deadline).await?;
                 let supplied = args["password"].as_str().filter(|s| !s.is_empty());
                 let password = supplied
                     .map(str::to_owned)
                     .or_else(|| vault_password(&previous))
                     .ok_or_else(password_required)?;
-                let mut next = self.pull_state(&previous, &password).await?;
+                let mut next = self.pull_state(&previous, &password, deadline).await?;
                 if let Some(password) = supplied
                     && args["remember"].as_bool().unwrap_or(true)
                 {
@@ -295,18 +297,41 @@ impl Runtime {
         }
     }
 
+    async fn begin_sync(
+        &self,
+        previous: StoredState,
+        deadline: Instant,
+    ) -> Result<(std::fs::File, StoredState), ToolError> {
+        let identity = login_identity(&previous).ok_or_else(not_signed_in)?;
+        let directory = self.store.lock().await.directory.clone();
+        let guard = tokio::time::timeout_at(deadline, crate::storage::sync_lock(&directory))
+            .await
+            .map_err(|_| ToolError::new("sync_failed", "Cloud synchronization timed out."))?
+            .map_err(|e| error("storage_error", e))?;
+        // Another terminal may have refreshed the cache, logged out or
+        // switched accounts while this operation waited for the lock.
+        let current = self.snapshot().await?;
+        if identity != login_identity(&current).ok_or_else(not_signed_in)? {
+            return Err(ToolError::new(
+                "state_changed",
+                "Termius login changed in another process; retry the operation.",
+            ));
+        }
+        Ok((guard, current))
+    }
+
     async fn pull_state(
         &self,
         previous: &StoredState,
         password: &str,
+        deadline: Instant,
     ) -> Result<StoredState, ToolError> {
         let mut next = previous.clone();
         let session = next.session.as_mut().ok_or_else(not_signed_in)?;
-        let snapshot =
-            tokio::time::timeout(Duration::from_secs(120), cloud::pull(session, password))
-                .await
-                .map_err(|_| ToolError::new("sync_failed", "Cloud synchronization timed out."))?
-                .map_err(|e| error("sync_failed", e))?;
+        let snapshot = tokio::time::timeout_at(deadline, cloud::pull(session, password))
+            .await
+            .map_err(|_| ToolError::new("sync_failed", "Cloud synchronization timed out."))?
+            .map_err(|e| error("sync_failed", e))?;
         let timestamp = match snapshot.get("last_synced") {
             Some(Value::String(s)) if !s.is_empty() => s.clone(),
             Some(v) if v.is_number() => v.to_string(),
@@ -324,14 +349,22 @@ impl Runtime {
     ) -> Result<(StoredState, Option<String>), ToolError> {
         let _guard = self.mutation.lock().await;
         let previous = self.snapshot().await?;
-        require_signed_in(&previous)?;
-        let password = vault_password(&previous).ok_or_else(password_required)?;
-        if !is_stale(previous.last_synced.as_deref(), ttl)
-            && previous.inventory.get("host_set").is_some()
-        {
+        let fresh = |state: &StoredState| {
+            !is_stale(state.last_synced.as_deref(), ttl)
+                && state.inventory.get("host_set").is_some()
+        };
+        if fresh(&previous) {
+            login_identity(&previous).ok_or_else(not_signed_in)?;
+            vault_password(&previous).ok_or_else(password_required)?;
             return Ok((previous, None));
         }
-        match self.pull_state(&previous, &password).await {
+        let deadline = Instant::now() + SYNC_TIMEOUT;
+        let (_sync, previous) = self.begin_sync(previous, deadline).await?;
+        let password = vault_password(&previous).ok_or_else(password_required)?;
+        if fresh(&previous) {
+            return Ok((previous, None));
+        }
+        match self.pull_state(&previous, &password, deadline).await {
             Ok(next) => {
                 self.commit(&previous, next.clone()).await?;
                 Ok((next, None))
@@ -470,18 +503,11 @@ fn password_required() -> ToolError {
         "Vault password is required. Pass it to sync, set TERMIUS_VAULT_PASSWORD, or sign in with remember=true.",
     )
 }
-fn signed_in(state: &StoredState) -> bool {
-    state.session.as_ref().is_some_and(|s| {
-        s["username"].as_str().is_some_and(|v| !v.is_empty())
-            && s["apikey"].as_str().is_some_and(|v| !v.is_empty())
-    })
-}
-fn require_signed_in(state: &StoredState) -> Result<(), ToolError> {
-    if signed_in(state) {
-        Ok(())
-    } else {
-        Err(not_signed_in())
-    }
+fn login_identity(state: &StoredState) -> Option<(&str, &str)> {
+    let session = state.session.as_ref()?;
+    let username = session["username"].as_str()?;
+    let token = session["apikey"].as_str()?;
+    (!username.is_empty() && !token.is_empty()).then_some((username, token))
 }
 fn vault_password(state: &StoredState) -> Option<String> {
     std::env::var("TERMIUS_VAULT_PASSWORD")
@@ -634,6 +660,43 @@ pub fn validate(name: &str, args: &Value) -> Result<(), ToolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn waiting_terminal_reuses_a_refresh_but_never_switches_logins() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let directory = temp.path().join("state");
+        let mut peer = Store::open_with(directory.clone(), None, Some("0"))?;
+        peer.state.session = Some(json!({"username":"fixture","apikey":"fixture-token"}));
+        peer.state.vault_password = Some("fixture-password".into());
+        peer.save()?;
+        let runtime = Runtime::new(Store::open_with(directory.clone(), None, Some("0"))?);
+
+        for switch_login in [false, true] {
+            peer.state.last_synced = None;
+            peer.save()?;
+            let guard = crate::storage::sync_lock(&directory).await?;
+            let pending = runtime.ensure_fresh(60, false);
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            if switch_login {
+                peer.state.session = Some(json!({"username":"fixture","apikey":"another-token"}));
+            }
+            peer.state.inventory = json!({"host_set":[{"id":42}]});
+            peer.state.last_synced = Some(now_timestamp());
+            peer.save()?;
+            drop(guard);
+            let result = tokio::time::timeout(Duration::from_secs(2), pending).await?;
+            if switch_login {
+                assert_eq!(result.err().unwrap().code, "state_changed");
+            } else {
+                let (state, warning) = result?;
+                assert!(warning.is_none());
+                assert_eq!(state.inventory["host_set"][0]["id"], 42);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn warning_projection_is_account_aware_without_mutating_cached_diagnostics() {
         const OTHER_WARNING: &str = "Personal keyserver keys could not be authenticated";

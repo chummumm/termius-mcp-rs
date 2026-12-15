@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.4
+
+### Fixed
+
+- Ask each SSH server whether it accepts the username alone before sending any saved credentials. This applies to commands, SFTP and jump hosts.
+- Allow simultaneous CLI and MCP startup against one data directory. Coordinate cloud refreshes across terminals and reuse fresh inventory while preserving login and revision checks.
+
+### Validation
+
+- Exercise passwordless SSH with missing, empty and previously saved passwords. Verify password fallback and rejection, concurrent CLI startup, cache reuse and login changes during synchronization.
+
 ## 0.1.3
 
 ### Changed

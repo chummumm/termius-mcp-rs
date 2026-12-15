@@ -108,6 +108,33 @@ fn both_original_entry_points_print_plain_signed_out_status() -> Result<()> {
 }
 
 #[test]
+fn simultaneous_terminals_share_the_saved_login() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let data = directory.path().join("state");
+    seed(&data, true)?;
+    let [(_, cli), (_, mcp)] = binaries();
+    let start = std::sync::Barrier::new(2);
+    let status = |binary| {
+        start.wait();
+        invoke(binary, &data, &["status"], "")
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let peer = scope.spawn(|| status(cli));
+        let second = status(mcp);
+        (peer.join().unwrap(), second)
+    });
+    for result in [first?, second?] {
+        assert_eq!(result.code, Some(0));
+        assert!(
+            result
+                .stdout
+                .contains("Signed in as fixture@example.invalid, 2 hosts")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn status_uses_the_original_summary_without_cloud_access() -> Result<()> {
     for (name, binary) in binaries() {
         for (fresh, expected) in [(true, "fresh"), (false, "stale")] {
