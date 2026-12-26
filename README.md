@@ -142,9 +142,16 @@ ambiguous. Snippet inventories include their script contents by default.
 
 `hosts` and `host` automatically refresh after 600 seconds; a failed refresh may
 return cached data with `stale: true` and `sync_error`. Missing local sign-in
-state or a missing vault password still fails. `exec`, `files` and `inventory` refresh according to
-`TERMIUS_SYNC_TTL` (default 60 seconds) and do not execute on a failed refresh.
-Incomplete identities, keys, group relations and host chains fail closed.
+state or a missing vault password still fails. `exec`, `files` and `inventory`
+refresh according to `TERMIUS_SYNC_TTL` (default 60 seconds).
+
+If the network fails, synchronization times out or the cloud returns HTTP 408,
+429 or 5xx, `exec` and `files` can use the signed-in account's last saved
+inventory. Results include `stale: true`, `sync_error` and `last_synced`. This
+includes writes. Addresses, credentials and revocations may have changed since
+that snapshot. Run `sync` and check for success first when freshness is essential.
+Access denials, account changes and incomplete routes still block connections.
+Explicit `sync` and `inventory` still report refresh failures.
 
 ### Smaller tool responses
 
@@ -218,8 +225,9 @@ client. Use the output controls above to reduce either representation.
   key and key passphrase authentication are implemented.
 - `timeout` accepts 1–86400 seconds, default 60. It covers the **SSH phase**,
   including connection and command/transfer. An automatic cloud refresh may
-  precede it and has a separate 120-second limit. Login/cloud mutations are
-  serialized; allow for queueing when choosing the MCP client's tool timeout.
+  precede it. The separate refresh limit is 10 seconds with cached hosts and
+  120 seconds otherwise. Allow extra time for login or sync operations already
+  queued in the same process.
 - SSH timeout closes the route and returns `timed_out: true`, `exit_code: null`
   and captured output. This does not guarantee the remote process has stopped.
   MCP cancellation closes the route and suppresses the cancelled response.

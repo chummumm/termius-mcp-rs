@@ -42,6 +42,26 @@ impl fmt::Display for HttpStatus {
     }
 }
 impl std::error::Error for HttpStatus {}
+
+/// Only transport failures and temporary HTTP responses permit cached SSH.
+/// Keep the cause typed without carrying request headers or response bodies.
+#[derive(Debug)]
+pub(crate) struct Unavailable(pub &'static str);
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Unavailable {}
+
+pub(crate) fn is_unavailable(error: &anyhow::Error) -> bool {
+    error.is::<Unavailable>()
+        || matches!(
+            error.downcast_ref::<HttpStatus>(),
+            Some(HttpStatus(408 | 429 | 500..=599))
+        )
+}
+
 #[derive(Debug)]
 struct NotMigrated;
 impl fmt::Display for NotMigrated {
@@ -93,7 +113,7 @@ async fn response_json(mut response: reqwest::Response) -> Result<(StatusCode, V
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| anyhow!("Cloud response transfer failed"))?
+        .map_err(|_| Unavailable("Cloud response transfer failed"))?
     {
         ensure!(
             body.len() + chunk.len() <= MAX_BODY,
@@ -123,17 +143,22 @@ async fn request(
     if let Some(body) = body {
         req = req.json(body);
     }
-    let response = req
-        .send()
-        .await
-        .map_err(|_| anyhow!("Unable to reach Termius Cloud over HTTPS"))?;
+    let response = req.send().await.map_err(|e| {
+        if e.is_builder() {
+            anyhow!("Invalid Termius Cloud request")
+        } else {
+            Unavailable("Unable to reach Termius Cloud over HTTPS").into()
+        }
+    })?;
+    // Only login needs error bodies. A stalled body must not turn a known
+    // access denial into a transport timeout during inventory refresh.
+    if token.is_some() && !response.status().is_success() {
+        return Err(HttpStatus(response.status().as_u16()).into());
+    }
     response_json(response).await
 }
 async fn get(client: &Client, endpoint: &str, token: &str) -> Result<Value> {
-    let (status, value) = request(client, Method::GET, endpoint, Some(token), None).await?;
-    if !status.is_success() {
-        return Err(HttpStatus(status.as_u16()).into());
-    }
+    let (_, value) = request(client, Method::GET, endpoint, Some(token), None).await?;
     ensure!(
         value.is_object() || value.is_array(),
         "Unexpected Cloud response shape"
@@ -900,6 +925,18 @@ pub async fn pull(session: &mut Value, password: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ssh_fallback_requires_a_temporary_cloud_failure() {
+        for code in [408, 429, 500, 502, 503, 504] {
+            assert!(is_unavailable(&HttpStatus(code).into()), "{code}");
+        }
+        for code in [301, 400, 401, 403, 404, 410, 422] {
+            assert!(!is_unavailable(&HttpStatus(code).into()), "{code}");
+        }
+        assert!(is_unavailable(&Unavailable("transfer failed").into()));
+        assert!(!is_unavailable(&anyhow!("Termius Cloud returned HTTP 503")));
+    }
+
     #[test]
     fn proto_names_and_session_schema() {
         let value = snake_payload(

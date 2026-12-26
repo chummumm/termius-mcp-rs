@@ -14,6 +14,14 @@ use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_SYNC_TTL: u64 = 60;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+const CACHED_SSH_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Refresh {
+    HostRead,
+    Connection,
+    Inventory,
+}
 
 pub fn catalog() -> &'static Value {
     static CATALOG: OnceLock<Value> = OnceLock::new();
@@ -102,16 +110,22 @@ impl Runtime {
         validate(name, &args)?;
         if matches!(name, "exec" | "files") {
             // The SSH layer owns cancellation and closes every hop before returning.
-            let snapshot = tokio::select! {
+            let (state, warning) = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ToolError::new("cancelled", "Cancelled by the client")),
-                value = self.ensure_fresh(sync_ttl(), false) => value?,
+                value = self.ensure_fresh(Refresh::Connection) => value?,
             };
             if cancel.is_cancelled() {
                 return Err(ToolError::new("cancelled", "Cancelled by the client"));
             }
-            let spec = inventory::resolve(&snapshot.0.inventory, required_string(&args, "name")?)
-                .map_err(|e| error("ssh_failed", e))?;
+            let spec = inventory::resolve(&state.inventory, required_string(&args, "name")?)
+                .map_err(|e| match &warning {
+                    Some(reason) => ToolError::new(
+                        "sync_failed",
+                        format!("{reason} Cached route unavailable: {e}"),
+                    ),
+                    None => error("ssh_failed", e),
+                })?;
             let mut out = if name == "exec" {
                 ssh::run_exec(&spec, &args, cancel)
                     .await
@@ -127,6 +141,11 @@ impl Runtime {
                 && let Some(page) = Pagination::from_args(&args)?
             {
                 page.apply(&mut out, "entries")?;
+            }
+            if let Some(message) = warning {
+                out["stale"] = json!(true);
+                out["sync_error"] = json!(message);
+                out["last_synced"] = json!(state.last_synced);
             }
             return Ok(out);
         }
@@ -229,13 +248,16 @@ impl Runtime {
                 let _guard = self.mutation.lock().await;
                 let previous = self.snapshot().await?;
                 let deadline = Instant::now() + SYNC_TIMEOUT;
-                let (_sync, previous) = self.begin_sync(previous, deadline).await?;
+                let (_sync, previous) = self.begin_sync(&previous, deadline).await?;
                 let supplied = args["password"].as_str().filter(|s| !s.is_empty());
                 let password = supplied
                     .map(str::to_owned)
                     .or_else(|| vault_password(&previous))
                     .ok_or_else(password_required)?;
-                let mut next = self.pull_state(&previous, &password, deadline).await?;
+                let mut next = self
+                    .pull_state(&previous, &password, deadline)
+                    .await
+                    .map_err(|e| error("sync_failed", e))?;
                 if let Some(password) = supplied
                     && args["remember"].as_bool().unwrap_or(true)
                 {
@@ -249,7 +271,7 @@ impl Runtime {
                 Ok(out)
             }
             "hosts" | "host" => {
-                let (state, warning) = self.ensure_fresh(600, true).await?;
+                let (state, warning) = self.ensure_fresh(Refresh::HostRead).await?;
                 let mut out = if name == "hosts" {
                     let hosts = inventory::hosts(&state.inventory, args["query"].as_str())
                         .map_err(|e| error("inventory_failed", e))?;
@@ -279,7 +301,7 @@ impl Runtime {
                 Ok(out)
             }
             "inventory" => {
-                let (state, _) = self.ensure_fresh(sync_ttl(), false).await?;
+                let (state, _) = self.ensure_fresh(Refresh::Inventory).await?;
                 let kind = required_string(args, "kind")?;
                 let mut out = inventory::list(
                     &state.inventory,
@@ -299,17 +321,22 @@ impl Runtime {
 
     async fn begin_sync(
         &self,
-        previous: StoredState,
+        previous: &StoredState,
         deadline: Instant,
     ) -> Result<(std::fs::File, StoredState), ToolError> {
-        let identity = login_identity(&previous).ok_or_else(not_signed_in)?;
+        login_identity(previous).ok_or_else(not_signed_in)?;
         let directory = self.store.lock().await.directory.clone();
         let guard = tokio::time::timeout_at(deadline, crate::storage::sync_lock(&directory))
             .await
             .map_err(|_| ToolError::new("sync_failed", "Cloud synchronization timed out."))?
             .map_err(|e| error("storage_error", e))?;
-        // Another terminal may have refreshed the cache, logged out or
-        // switched accounts while this operation waited for the lock.
+        Ok((guard, self.same_login_snapshot(previous).await?))
+    }
+
+    // A second terminal may have refreshed, signed out or switched accounts
+    // while this call waited for the sync lock or the cloud.
+    async fn same_login_snapshot(&self, previous: &StoredState) -> Result<StoredState, ToolError> {
+        let identity = login_identity(previous).ok_or_else(not_signed_in)?;
         let current = self.snapshot().await?;
         if identity != login_identity(&current).ok_or_else(not_signed_in)? {
             return Err(ToolError::new(
@@ -317,7 +344,7 @@ impl Runtime {
                 "Termius login changed in another process; retry the operation.",
             ));
         }
-        Ok((guard, current))
+        Ok(current)
     }
 
     async fn pull_state(
@@ -325,13 +352,12 @@ impl Runtime {
         previous: &StoredState,
         password: &str,
         deadline: Instant,
-    ) -> Result<StoredState, ToolError> {
+    ) -> anyhow::Result<StoredState> {
         let mut next = previous.clone();
         let session = next.session.as_mut().ok_or_else(not_signed_in)?;
         let snapshot = tokio::time::timeout_at(deadline, cloud::pull(session, password))
             .await
-            .map_err(|_| ToolError::new("sync_failed", "Cloud synchronization timed out."))?
-            .map_err(|e| error("sync_failed", e))?;
+            .map_err(|_| cloud::Unavailable("Cloud synchronization timed out."))??;
         let timestamp = match snapshot.get("last_synced") {
             Some(Value::String(s)) if !s.is_empty() => s.clone(),
             Some(v) if v.is_number() => v.to_string(),
@@ -344,11 +370,15 @@ impl Runtime {
 
     async fn ensure_fresh(
         &self,
-        ttl: u64,
-        allow_stale: bool,
+        mode: Refresh,
     ) -> Result<(StoredState, Option<String>), ToolError> {
         let _guard = self.mutation.lock().await;
         let previous = self.snapshot().await?;
+        let ttl = if mode == Refresh::HostRead {
+            600
+        } else {
+            sync_ttl()
+        };
         let fresh = |state: &StoredState| {
             !is_stale(state.last_synced.as_deref(), ttl)
                 && state.inventory.get("host_set").is_some()
@@ -358,8 +388,20 @@ impl Runtime {
             vault_password(&previous).ok_or_else(password_required)?;
             return Ok((previous, None));
         }
-        let deadline = Instant::now() + SYNC_TIMEOUT;
-        let (_sync, previous) = self.begin_sync(previous, deadline).await?;
+        let cached_ssh = mode == Refresh::Connection && has_cached_hosts(&previous);
+        let deadline = Instant::now()
+            + if cached_ssh {
+                CACHED_SSH_SYNC_TIMEOUT
+            } else {
+                SYNC_TIMEOUT
+            };
+        let (_sync, previous) = match self.begin_sync(&previous, deadline).await {
+            Ok(ready) => ready,
+            Err(e) if cached_ssh && e.code == "sync_failed" => {
+                return self.cached_connection(&previous, e).await;
+            }
+            Err(e) => return Err(e),
+        };
         let password = vault_password(&previous).ok_or_else(password_required)?;
         if fresh(&previous) {
             return Ok((previous, None));
@@ -369,10 +411,36 @@ impl Runtime {
                 self.commit(&previous, next.clone()).await?;
                 Ok((next, None))
             }
-            Err(e) if allow_stale => Ok((previous, Some(e.message))),
-            Err(e) => Err(e),
+            Err(e) if mode == Refresh::HostRead => Ok((previous, Some(e.to_string()))),
+            Err(e) if mode == Refresh::Connection && cloud::is_unavailable(&e) => {
+                self.cached_connection(&previous, error("sync_failed", e))
+                    .await
+            }
+            Err(e) => Err(error("sync_failed", e)),
         }
     }
+
+    async fn cached_connection(
+        &self,
+        previous: &StoredState,
+        failure: ToolError,
+    ) -> Result<(StoredState, Option<String>), ToolError> {
+        let current = self.same_login_snapshot(previous).await?;
+        vault_password(&current).ok_or_else(password_required)?;
+        if !has_cached_hosts(&current) {
+            return Err(failure);
+        }
+        let warning =
+            is_stale(current.last_synced.as_deref(), sync_ttl()).then_some(failure.message);
+        Ok((current, warning))
+    }
+}
+
+fn has_cached_hosts(state: &StoredState) -> bool {
+    state.last_synced.is_some()
+        && state.inventory["host_set"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
 }
 
 fn login_summary(session: &Value, remembered: bool) -> Value {
@@ -662,6 +730,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn cached_ssh_rechecks_local_state_after_cloud_failure() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let directory = temp.path().join("state");
+        let mut peer = Store::open_with(directory.clone(), None, Some("0"))?;
+        peer.state.session = Some(json!({"username":"fixture","apikey":"device-token"}));
+        peer.state.vault_password = Some("test-password".into());
+        peer.state.last_synced = Some("0".into());
+        peer.state.inventory = json!({"host_set":[{"id":42}]});
+        peer.save()?;
+        let previous = peer.state.clone();
+        let runtime = Runtime::new(Store::open_with(directory, None, Some("0"))?);
+        let fallback =
+            || runtime.cached_connection(&previous, ToolError::new("sync_failed", "offline"));
+
+        // A malformed local session fails before making a network request.
+        let result = runtime.ensure_fresh(Refresh::Connection).await;
+        assert_eq!(result.err().unwrap().code, "sync_failed");
+        let (state, warning) = fallback().await?;
+        assert_eq!(warning.as_deref(), Some("offline"));
+        assert_eq!(state.last_synced.as_deref(), Some("0"));
+
+        peer.state.inventory = json!({"host_set":[]});
+        peer.save()?;
+        assert_eq!(fallback().await.err().unwrap().code, "sync_failed");
+        peer.state.inventory = json!({"host_set":[{"id":43}]});
+        peer.state.last_synced = Some(now_timestamp());
+        peer.save()?;
+        let (state, warning) = fallback().await?;
+        assert!(warning.is_none());
+        assert_eq!(state.inventory["host_set"][0]["id"], 43);
+        peer.state.session = Some(json!({"username":"fixture","apikey":"new-token"}));
+        peer.save()?;
+        assert_eq!(fallback().await.err().unwrap().code, "state_changed");
+        peer.state = StoredState::default();
+        peer.save()?;
+        assert_eq!(fallback().await.err().unwrap().code, "not_signed_in");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn waiting_terminal_reuses_a_refresh_but_never_switches_logins() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let directory = temp.path().join("state");
@@ -675,7 +783,7 @@ mod tests {
             peer.state.last_synced = None;
             peer.save()?;
             let guard = crate::storage::sync_lock(&directory).await?;
-            let pending = runtime.ensure_fresh(60, false);
+            let pending = runtime.ensure_fresh(Refresh::Connection);
             tokio::pin!(pending);
             assert!(futures_util::poll!(&mut pending).is_pending());
             if switch_login {

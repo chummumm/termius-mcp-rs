@@ -213,7 +213,7 @@
   {
     "name": "exec",
     "title": "Run SSH Command",
-    "description": "Execute a remote command over SSH using saved credentials and Host Chaining. Auto-syncs stale inventory (TERMIUS_SYNC_TTL; separate 120-second sync limit). Use max_output_chars for verbose commands. timeout closes the route and returns timed_out=true, exit_code=null and captured output; the remote process may continue. Returns stdout, stderr, exit_code and truncated. host_key_verification describes configured modes only when any endpoint is strict. Unspecified key checking is disabled; inherited true still verifies. Never echo unrequested secrets.",
+    "description": "Execute a remote command over SSH using saved credentials and Host Chaining. Auto-syncs after TERMIUS_SYNC_TTL (10s with cached hosts, otherwise 120s). Temporary sync failures allow cached routes with stale=true, sync_error and last_synced. Cloud changes may be missing. Use max_output_chars for verbose commands. timeout closes the route and returns timed_out=true, exit_code=null and captured output; the remote process may continue. Returns stdout, stderr, exit_code and truncated. host_key_verification describes configured modes only when any endpoint is strict. Unspecified key checking is disabled; inherited true still verifies. Never echo unrequested secrets.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -258,7 +258,7 @@
   {
     "name": "files",
     "title": "SFTP Files",
-    "description": "SFTP via saved credentials and Host Chaining. Auto-syncs stale inventory (TERMIUS_SYNC_TTL; separate 120-second sync limit). list supports limit/offset; stat returns metadata; read/write use inline text or base64 (max 200000 decoded bytes). get copies remote to local_path; put copies local_path to remote, streaming without a total-size cap or returning file content. mkdir/rm support recursive; rename needs dest. timeout covers SSH connection and transfer; raise it for large files. host_key_verification appears only when any endpoint is strict; it describes modes, not completed handshakes. Unspecified key checking is disabled; inherited true verifies. Never echo unrequested secrets.",
+    "description": "SFTP via saved credentials and Host Chaining. Auto-syncs after TERMIUS_SYNC_TTL (10s with cached hosts, otherwise 120s). Temporary sync failures allow cached routes with stale=true, sync_error and last_synced. Cloud changes may be missing. list supports limit/offset; stat returns metadata; read/write use inline text or base64 (max 200000 decoded bytes). get copies remote to local_path; put copies local_path to remote, streaming without a total-size cap or returning file content. mkdir/rm support recursive; rename needs dest. timeout covers SSH connection and transfer; raise it for large files. host_key_verification appears only when any endpoint is strict; it describes modes, not completed handshakes. Unspecified key checking is disabled; inherited true verifies. Never echo unrequested secrets.",
     "inputSchema": {
       "type": "object",
       "properties": {

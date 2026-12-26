@@ -141,6 +141,81 @@ fn file_sha256(path: &str) -> Result<[u8; 32]> {
     Ok(digest.finalize().into())
 }
 
+fn runtime_store(fixture: &Fixture) -> Result<Store> {
+    let spec = fixture.spec();
+    let mut store = Store::open_with(
+        fixture.directory.path().join("runtime-state"),
+        Some("test-only-state-passphrase"),
+        Some("0"),
+    )?;
+    store.state.session =
+        Some(json!({"username":"fixture@example.invalid","apikey":"fixture-device-token"}));
+    store.state.vault_password = Some("fixture-vault-password".into());
+    store.state.last_synced = Some(OffsetDateTime::now_utc().format(&Rfc3339)?);
+    store.state.inventory = json!({
+        "host_set":[
+            {"id":1,"label":"fixture","address":spec.target.address,"ssh_config":10},
+            {"id":2,"_undecryptable":true},
+            {"id":3,"_undecryptable":true}
+        ],
+        "sshconfig_set":[{"id":10,"identity":100,"port":spec.target.port,"strict_host_key_check":true}],
+        "identity_set":[{"id":100,"username":spec.target.username,"ssh_key":300}],
+        "sshkeycrypt_set":[{"id":300,"label":"fixture-key","private_key":spec.target.private_key}],
+        "knownhost_set":[{"id":400,"hostnames":format!("[{}]:{}",spec.target.address,spec.target.port),"key":spec.target.known_host_keys[0]}],
+        "unreadable_entities":2,
+        "sync_warnings":["Team vault keys could not be loaded; entities requiring those keys remain unavailable"]
+    });
+    Ok(store)
+}
+
+#[tokio::test]
+#[ignore = "requires sshd and ssh-keygen; uses only a disposable localhost server"]
+async fn openssh_cached_exec_and_files_survive_stalled_sync() -> Result<()> {
+    let fixture = Fixture::start()?;
+    let mut store = runtime_store(&fixture)?;
+    store.state.last_synced = Some("0".into());
+    store.save()?;
+    // Simulate a separate terminal stuck in cloud I/O. Neither call can
+    // reach the cloud, and both must still verify the saved server key.
+    let directory = store.directory.clone();
+    use std::os::unix::fs::OpenOptionsExt;
+    let sync_lock = std::fs::File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(directory.join("sync.lock"))?;
+    sync_lock.lock()?;
+    let other = Store::open_with(directory, Some("test-only-state-passphrase"), Some("0"))?;
+    let exec = Runtime::new(store);
+    let files = Runtime::new(other);
+    std::fs::write(fixture.remote("cached.txt"), "cached-file")?;
+    let (command, read) = tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::try_join!(
+            exec.call(
+                "exec",
+                json!({"name":"1","command":"printf cached-exec"}),
+                token()
+            ),
+            files.call(
+                "files",
+                json!({"name":"fixture","action":"read","path":fixture.remote("cached.txt")}),
+                token()
+            ),
+        )
+    })
+    .await??;
+    assert_eq!(command["stdout"], "cached-exec");
+    assert_eq!(read["content"], "cached-file");
+    for result in [&command, &read] {
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["stale"], true);
+        assert_eq!(result["last_synced"], "0");
+        assert_eq!(result["sync_error"], "Cloud synchronization timed out.");
+        assert!(result.get("host_key_verification").is_some());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires sshd and ssh-keygen; uses only a disposable localhost server"]
 async fn openssh_get_put_stream_files_larger_than_fifty_mib() -> Result<()> {
@@ -278,28 +353,7 @@ async fn openssh_exec_and_all_sftp_actions() -> Result<()> {
     std::fs::write(format!("{paged}/B.txt"), "second file")?;
     std::fs::write(format!("{paged}/a.txt"), "first file")?;
     std::fs::create_dir(format!("{paged}/z-dir"))?;
-    let mut store = Store::open_with(
-        fixture.directory.path().join("runtime-state"),
-        Some("test-only-state-passphrase"),
-        Some("0"),
-    )?;
-    store.state.session =
-        Some(json!({"username":"fixture@example.invalid","apikey":"fixture-device-token"}));
-    store.state.vault_password = Some("fixture-vault-password".into());
-    store.state.last_synced = Some(OffsetDateTime::now_utc().format(&Rfc3339)?);
-    store.state.inventory = json!({
-        "host_set":[
-            {"id":1,"label":"fixture","address":spec.target.address,"ssh_config":10},
-            {"id":2,"_undecryptable":true},
-            {"id":3,"_undecryptable":true}
-        ],
-        "sshconfig_set":[{"id":10,"identity":100,"port":spec.target.port,"strict_host_key_check":true}],
-        "identity_set":[{"id":100,"username":spec.target.username,"ssh_key":300}],
-        "sshkeycrypt_set":[{"id":300,"label":"fixture-key","private_key":spec.target.private_key}],
-        "knownhost_set":[{"id":400,"hostnames":format!("[{}]:{}",spec.target.address,spec.target.port),"key":spec.target.known_host_keys[0]}],
-        "unreadable_entities":2,
-        "sync_warnings":["Team vault keys could not be loaded; entities requiring those keys remain unavailable"]
-    });
+    let store = runtime_store(&fixture)?;
     store.save()?;
     let runtime = Runtime::new(store);
     let full = runtime
@@ -353,6 +407,8 @@ async fn openssh_exec_and_all_sftp_actions() -> Result<()> {
     for result in [&full, &first_page, &last_page, &executed] {
         assert_eq!(result["ok"], true);
         assert!(result.get("sync_warnings").is_none());
+        assert!(result.get("stale").is_none());
+        assert!(result.get("sync_error").is_none());
         assert!(result.get("unreadable_entities").is_none());
     }
 

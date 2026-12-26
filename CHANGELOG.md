@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5
+
+### Fixed
+
+- Keep SSH commands and SFTP available during temporary cloud outages. With cached hosts, automatic refresh has a 10-second limit. Results using cached routes include `stale`, `sync_error` and `last_synced`.
+- Recheck the local login and inventory before using a cached route. Authentication failures and incomplete routes still block connections. Cached data may predate cloud changes or revocations.
+
 ## 0.1.4
 
 ### Fixed

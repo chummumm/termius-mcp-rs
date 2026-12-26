@@ -69,9 +69,10 @@ matched the deterministic fixture's modulus, client public value and both proofs
 | Transport failure | A broken output pipe ends the session and cancels active work even if input remains open |
 | Errors | Cloud and SFTP error bodies are not echoed into tool results |
 
-The SSH timeout starts after automatic cloud refresh, as in the Python source.
-Tool descriptions now state this explicitly. Cloud refresh is separately capped
-at 120 seconds; queued login/sync mutations can add waiting time.
+The SSH timeout starts after automatic cloud refresh. With cached hosts,
+`exec` and `files` allow 10 seconds for refresh and can use the saved route
+during temporary cloud outages. Other refreshes allow 120 seconds. Queued
+login/sync mutations can add waiting time.
 
 Unreadable cloud entities remain marked as unavailable and are hidden from safe
 inventories. `unreadable_entities` and optional `sync_warnings` make incomplete
